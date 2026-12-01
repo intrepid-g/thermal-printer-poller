@@ -13,6 +13,7 @@ The printer's BLE address (a macOS-assigned UUID) is asked once, then saved.
 
 import asyncio
 import json
+from datetime import date
 import sys
 
 import usb.backend.libusb1
@@ -194,7 +195,9 @@ def todo_image(raw: str) -> Image.Image:
     """A to-do JSON document drawn with check-boxes; SystemExit with a message when it is bad."""
     try:
         data = json.loads(raw)
-        todo = parse_todo(data.get("title"), data.get("subtitle"), data.get("items"), bool(data.get("show_totals")))
+        todo = parse_todo(data.get("title"), data.get("subtitle"), data.get("items"),
+                          bool(data.get("show_totals")), bool(data.get("only_todos")), date.today(),
+                          data.get("sort"))
     except (ValueError, AttributeError) as exc:
         sys.exit(f"btprint todo: {exc}")
     return draw_todo(todo, ImageFont.truetype(MENLO, 22), ImageFont.truetype(MENLO, 28, index=1), WIDTH)
