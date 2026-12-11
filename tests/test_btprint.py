@@ -58,11 +58,25 @@ class TodoTest(unittest.TestCase):
 
 
 class BandTest(unittest.TestCase):
-    def test_a_tall_image_is_sent_as_several_blocks_with_one_init_and_one_feed(self):
+    def test_a_tall_blank_image_is_sent_as_1024_row_blocks_with_one_init_and_one_feed(self):
         data = btprint.payload(Image.new("1", (384, 2500), 1), 4)
         self.assertEqual(data.count(b"\x1dv0\x00"), 3)  # 1024 + 1024 + 452 rows
         self.assertTrue(data.startswith(b"\x1b@") and data.endswith(b"\x1bd\x04"))
         self.assertEqual(len(data), 2 + 3 * 8 + 2500 * 48 + 3)
+
+    def test_a_break_never_splits_a_line_of_text(self):
+        image = Image.new("1", (384, 1500), 1)
+        btprint.ImageDraw.Draw(image).rectangle((0, 1000, 383, 1030), fill=0)  # "text" across row 1024
+        self.assertEqual(btprint.band_breaks(image), [1000, 1500])
+
+    def test_no_blank_row_near_the_limit_falls_back_to_a_hard_cut(self):
+        self.assertEqual(btprint.band_breaks(Image.new("1", (384, 1500), 0)), [1024, 1500])
+
+    def test_the_rule_frames_the_print_top_and_bottom(self):
+        out = btprint.with_rule(Image.new("1", (384, 100), 1))
+        self.assertEqual(out.height, 100 + 2 * btprint.RULE_HEIGHT)
+        dark = [y for y in range(out.height) if out.getpixel((10, y)) == 0]
+        self.assertTrue(dark[0] < btprint.RULE_HEIGHT and dark[-1] > 100 + btprint.RULE_HEIGHT)
 
 
 class WrapTest(unittest.TestCase):
