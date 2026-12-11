@@ -13,6 +13,7 @@ The printer's BLE address (a macOS-assigned UUID) is asked once, then saved.
 
 import asyncio
 import json
+import os
 from datetime import date
 import sys
 
@@ -83,11 +84,12 @@ def printer_address() -> str:
 
 
 def with_rule(image: Image.Image) -> Image.Image:
-    """Append a horizontal rule so consecutive prints are visibly separated."""
-    out = Image.new("1", (WIDTH, image.height + RULE_HEIGHT), 1)
-    out.paste(image, (0, 0))
-    y = image.height + RULE_HEIGHT // 2
-    ImageDraw.Draw(out).rectangle((0, y - 1, WIDTH, y + 1), fill=0)
+    """Put a horizontal rule above and below, so a cut-off print shows: the bottom rule is missing."""
+    out = Image.new("1", (WIDTH, image.height + 2 * RULE_HEIGHT), 1)
+    out.paste(image, (0, RULE_HEIGHT))
+    draw = ImageDraw.Draw(out)
+    for y in (RULE_HEIGHT // 2, image.height + RULE_HEIGHT * 3 // 2):
+        draw.rectangle((0, y - 1, WIDTH, y + 1), fill=0)
     return out
 
 
@@ -120,13 +122,34 @@ def usb_device():
     return usb.core.find(idVendor=USB_VENDOR, idProduct=USB_PRODUCT, backend=usb_backend())
 
 
-BAND_ROWS = 1024  # one GS v 0 block per band: a long list is many short blocks, never one huge one (height is 2 bytes)
+# tried one block per print → 2900- and 3200-row blocks print nothing (status 1a0bb8, no "done"); 1040 rows works.
+# Blocks of up to 1024 rows work, but the M120 stops between blocks and leaves a blank gap. So each break moves up
+# to a blank row: the gap falls between text lines, never through a letter.
+BAND_ROWS = 1024
+BREAK_SEARCH = 300  # how far up a break may move to find a blank row; none found → hard cut at BAND_ROWS
+
+
+def band_breaks(image: Image.Image) -> list[int]:
+    """Bottom row (exclusive) of each band: at most BAND_ROWS tall, ending on a blank row when one is near."""
+    raw, stride = image.convert("1").tobytes(), WIDTH // 8
+    blank = bytes([255]) * stride
+
+    def is_blank(y: int) -> bool:
+        return raw[y * stride : (y + 1) * stride] == blank
+
+    breaks, top = [], 0
+    while image.height - top > BAND_ROWS:
+        limit = top + BAND_ROWS
+        cut = next((y + 1 for y in range(limit - 1, limit - BREAK_SEARCH, -1) if is_blank(y)), limit)
+        breaks.append(cut)
+        top = cut
+    return breaks + [image.height]
 
 
 def payload(image: Image.Image, feed: int) -> bytes:
-    bands = []
-    for top in range(0, image.height, BAND_ROWS):
-        band = image.crop((0, top, WIDTH, min(top + BAND_ROWS, image.height)))
+    bands, top = [], 0
+    for bottom in band_breaks(image):
+        band, top = image.crop((0, top, WIDTH, bottom)), bottom
         raster = band.point(lambda p: 0 if p else 1).convert("1").tobytes()
         bands.append(b"\x1dv0\x00" + (WIDTH // 8).to_bytes(2, "little") + band.height.to_bytes(2, "little") + raster)
     return b"\x1b@" + b"".join(bands) + b"\x1bd" + bytes([feed])
@@ -156,36 +179,44 @@ def printer_online() -> bool:
 
 
 NOTIFY_CHAR = "0000ff03-0000-1000-8000-00805f9b34fb"
-QUIET_S, MAX_WAIT_S = 3.0, 120.0  # the printer notifies while it prints; hang up only after QUIET_S of silence
-# tried QUIET_S alone → long images cut off at ~800 rows: the printer goes quiet while it still prints, and the
-# hang-up drops the rest of its buffer. So also stay connected for the time the paper takes to come out.
-ROWS_PER_S = 25  # ponytail: conservative M120 estimate (measured ~36); slower is only a longer wait
+BAND_DONE = b"\x1a\x0f"  # the M120 notifies 1a0f0c when it has printed one GS v 0 block
+BAND_REFUSED = b"\x1a\x0b"  # 1a0bb8: block too tall, nothing will print
+ROWS_PER_S = 25  # send pace; the M120 prints ~18 rows/s, so its buffer only grows slowly
+# tried hanging up after 3 s of notify silence, then after an estimated print time → long prints lost their tail:
+# the printer is still printing the last band, and the hang-up drops it. Wait for its "band done" notice instead.
 
 
-def min_print_seconds(rows: int) -> float:
-    return min(MAX_WAIT_S, rows / ROWS_PER_S)
+def max_wait_seconds(rows: int) -> float:
+    return 30 + rows / 10  # ponytail: safety net if a "done" notice is lost; 10 rows/s is well under paper speed
+
+
 
 
 async def send(image: Image.Image, address: str, feed: int) -> None:
-    data = payload(image, feed)
+    data, bands = payload(image, feed), len(band_breaks(image))
     loop = asyncio.get_running_loop()
-    last = loop.time()
+    printed = 0
 
-    def heard(_handle, _data) -> None:
-        nonlocal last
-        last = loop.time()
+    def heard(_handle, note) -> None:
+        nonlocal printed
+        note = bytes(note)
+        if os.environ.get("BTPRINT_DEBUG"):
+            print(f"{loop.time():.2f} notify {note.hex()}", file=sys.stderr)
+        printed += note.startswith(BAND_DONE)
+        if note.startswith(BAND_REFUSED):
+            printed = -1
 
     async with BleakClient(address, timeout=20) as client:
         await client.start_notify(NOTIFY_CHAR, heard)
-        done_at = loop.time() + min_print_seconds(image.height)
+        give_up = loop.time() + max_wait_seconds(image.height)
         for i in range(0, len(data), CHUNK):
             await client.write_gatt_char(WRITE_CHAR, data[i : i + CHUNK], response=True)
-            # tried response=False + sleep(0.02), then acked writes alone → long images (~70 KB) cut off midway:
-            # the printer buffer overflows and drops bytes. Pace the send near the paper speed instead.
+            # tried response=False + sleep(0.02) → printer buffer overflowed; acked, paced writes instead
             await asyncio.sleep(CHUNK / (ROWS_PER_S * WIDTH // 8))
-        start = loop.time()
-        while (loop.time() - last < QUIET_S or loop.time() < done_at) and loop.time() - start < MAX_WAIT_S:
+        while 0 <= printed < bands and loop.time() < give_up:
             await asyncio.sleep(0.25)
+        if printed < bands:
+            print(f"warning: printer confirmed {printed} of {bands} bands", file=sys.stderr)
 
 
 def print_image(image: Image.Image, feed: int | None = None, rule: bool | None = None) -> None:
