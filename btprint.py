@@ -157,6 +157,13 @@ def printer_online() -> bool:
 
 NOTIFY_CHAR = "0000ff03-0000-1000-8000-00805f9b34fb"
 QUIET_S, MAX_WAIT_S = 3.0, 120.0  # the printer notifies while it prints; hang up only after QUIET_S of silence
+# tried QUIET_S alone → long images cut off at ~800 rows: the printer goes quiet while it still prints, and the
+# hang-up drops the rest of its buffer. So also stay connected for the time the paper takes to come out.
+ROWS_PER_S = 25  # ponytail: conservative M120 estimate (measured ~36); slower is only a longer wait
+
+
+def min_print_seconds(rows: int) -> float:
+    return min(MAX_WAIT_S, rows / ROWS_PER_S)
 
 
 async def send(image: Image.Image, address: str, feed: int) -> None:
@@ -170,11 +177,14 @@ async def send(image: Image.Image, address: str, feed: int) -> None:
 
     async with BleakClient(address, timeout=20) as client:
         await client.start_notify(NOTIFY_CHAR, heard)
+        done_at = loop.time() + min_print_seconds(image.height)
         for i in range(0, len(data), CHUNK):
-            await client.write_gatt_char(WRITE_CHAR, data[i : i + CHUNK], response=False)
-            await asyncio.sleep(0.02)
+            await client.write_gatt_char(WRITE_CHAR, data[i : i + CHUNK], response=True)
+            # tried response=False + sleep(0.02), then acked writes alone → long images (~70 KB) cut off midway:
+            # the printer buffer overflows and drops bytes. Pace the send near the paper speed instead.
+            await asyncio.sleep(CHUNK / (ROWS_PER_S * WIDTH // 8))
         start = loop.time()
-        while loop.time() - last < QUIET_S and loop.time() - start < MAX_WAIT_S:
+        while (loop.time() - last < QUIET_S or loop.time() < done_at) and loop.time() - start < MAX_WAIT_S:
             await asyncio.sleep(0.25)
 
 
